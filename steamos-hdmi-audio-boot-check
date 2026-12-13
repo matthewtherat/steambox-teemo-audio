@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+config=/etc/modprobe.d/hdmi-audio-fix.conf
+state_dir=/var/lib/steamos-hdmi-audio-fix
+attempted_kernel="$state_dir/reboot-attempted-kernel"
+
+expected_config=$'# Force the legacy HDA driver: the AVS HDMI card fails to probe on this device.\noptions snd-intel-dspcfg dsp_driver=1'
+if [[ ! -f "$config" ]] || ! cmp -s "$config" <(printf '%s\n' "$expected_config"); then
+    temp_config="$(mktemp /etc/modprobe.d/hdmi-audio-fix.conf.XXXXXX)"
+    trap 'rm -f "$temp_config"' EXIT
+    printf '%s\n' "$expected_config" > "$temp_config"
+    chmod 0644 "$temp_config"
+    mv -f "$temp_config" "$config"
+    trap - EXIT
+    echo "Restored $config"
+fi
+
+driver="$(lspci -nnk -s 00:1f.3 | awk -F ': ' '/Kernel driver in use:/ { print $2; exit }')"
+if [[ "$driver" == snd_hda_intel ]]; then
+    rm -f "$attempted_kernel"
+    echo "HDMI audio driver is active; no reboot required."
+    exit 0
+fi
+
+if [[ "$driver" != snd_soc_avs ]]; then
+    echo "Error: expected snd_soc_avs or snd_hda_intel on 00:1f.3, found '${driver:-none}'." >&2
+    exit 1
+fi
+
+kernel="$(uname -r)"
+if [[ -r "$attempted_kernel" ]] && [[ "$(<"$attempted_kernel")" == "$kernel" ]]; then
+    echo "Error: HDMI audio still uses snd_soc_avs after a reboot on kernel $kernel; not rebooting again." >&2
+    exit 1
+fi
+
+install -d -m 0755 "$state_dir"
+printf '%s\n' "$kernel" > "$attempted_kernel"
+echo "HDMI audio is using snd_soc_avs; rebooting once to apply the legacy HDA setting."
+systemctl reboot

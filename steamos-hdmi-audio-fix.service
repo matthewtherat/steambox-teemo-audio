@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the SteamOS HDMI audio driver setting after updates
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/steamos-hdmi-audio/boot-check
+
+[Install]
+WantedBy=multi-user.target
