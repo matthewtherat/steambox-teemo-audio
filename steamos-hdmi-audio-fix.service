@@ -1,6 +1,6 @@
 [Unit]
 Description=Restore the SteamOS HDMI audio driver setting after updates
-After=multi-user.target
+After=local-fs.target
 
 [Service]
 Type=oneshot

@@ -27,6 +27,13 @@ to apply the setting. It records the kernel version before doing so and will
 not repeatedly reboot on the same kernel if the driver switch fails. If the
 legacy driver is active, it clears that guard.
 
+Before installing, the installer checks whether `/etc` is read-only. If it
+is, it tells you and, after you confirm, uses SteamOS's `steamos-readonly`
+utility to temporarily allow writes. It restores the original read-only mode
+after installation, including if installation fails. The boot check uses the
+same temporary mode change when it needs to repair files after an update, and
+restores read-only mode before exiting or rebooting.
+
 The installer itself reboots the device once after installation. After the
 device returns, it checks the driver and lists ALSA and PipeWire audio outputs.
 
@@ -39,8 +46,8 @@ device returns, it checks the driver and lists ALSA and PipeWire audio outputs.
   beforehand to verify and accept its host key.
 - A SteamOS user with sudo access. The installer prompts for the sudo password
   when it installs the files.
-- The SteamOS root filesystem must allow writes to `/etc`. If it is read-only,
-  the install will fail rather than changing the filesystem mode automatically.
+- SteamOS's `steamos-readonly` utility, used only if `/etc` is read-only.
+  The installer never leaves read-only mode disabled intentionally.
 
 For SSH key authentication, set up a key on the computer and add its public
 key to the device's `~/.ssh/authorized_keys`. Do not put SSH or sudo passwords
@@ -101,6 +108,7 @@ selected.
 Run these commands on the SteamOS device to remove the workaround:
 
 ```bash
+sudo steamos-readonly disable
 sudo systemctl disable --now steamos-hdmi-audio-fix.service
 sudo rm -f /etc/systemd/system/steamos-hdmi-audio-fix.service
 sudo rm -f /etc/steamos-hdmi-audio/boot-check
@@ -108,6 +116,7 @@ sudo rmdir /etc/steamos-hdmi-audio 2>/dev/null || true
 sudo rm -f /etc/modprobe.d/hdmi-audio-fix.conf
 sudo rm -rf /var/lib/steamos-hdmi-audio-fix
 sudo systemctl daemon-reload
+sudo steamos-readonly enable
 sudo reboot
 ```
 

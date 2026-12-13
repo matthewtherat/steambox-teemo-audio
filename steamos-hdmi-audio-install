@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+stage="${1:-}"
+if [[ ! "$stage" =~ ^/tmp/steamos-hdmi-audio\.[[:alnum:]]+$ ]]; then
+    echo "Error: invalid staging directory." >&2
+    exit 2
+fi
+
+readonly_was_enabled=0
+
+filesystem_state() {
+    local options
+    options="$(findmnt --noheadings --output OPTIONS --target /etc)" || return 1
+    case ",$options," in
+        *,ro,*) printf 'read-only\n' ;;
+        *) printf 'writable\n' ;;
+    esac
+}
+
+restore_readonly_mode() {
+    if ((readonly_was_enabled)); then
+        if ! steamos-readonly enable; then
+            return 1
+        fi
+        local state
+        state="$(filesystem_state)" || return 1
+        if [[ "$state" != read-only ]]; then
+            echo "Error: SteamOS read-only mode did not become active." >&2
+            return 1
+        fi
+        readonly_was_enabled=0
+        echo "Restored SteamOS read-only mode."
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if ((readonly_was_enabled)); then
+        if ! restore_readonly_mode; then
+            echo "Error: failed to restore SteamOS read-only mode." >&2
+            status=1
+        fi
+    fi
+    rm -rf -- "$stage" || {
+        echo "Warning: could not remove temporary staging directory $stage." >&2
+        status=1
+    }
+    exit "$status"
+}
+trap cleanup EXIT
+
+filesystem_status="$(filesystem_state)" || {
+    echo "Error: could not determine the mount mode for /etc." >&2
+    exit 1
+}
+
+if [[ "$filesystem_status" == read-only ]]; then
+    if ! command -v steamos-readonly >/dev/null 2>&1; then
+        echo "Error: /etc is read-only and steamos-readonly is unavailable." >&2
+        exit 1
+    fi
+    echo "/etc is read-only; temporarily enabling writes for installation."
+    readonly_was_enabled=1
+    steamos-readonly disable
+    filesystem_status="$(filesystem_state)" || {
+        echo "Error: could not verify the mount mode after enabling writes." >&2
+        exit 1
+    }
+    if [[ "$filesystem_status" == read-only ]]; then
+        echo "Error: /etc is still read-only after steamos-readonly disable." >&2
+        exit 1
+    fi
+fi
+
+test_file="$(mktemp /etc/.steamos-hdmi-audio-write-test.XXXXXX)"
+rm -f -- "$test_file"
+
+install -D -m 0644 "$stage/hdmi-audio-fix.conf" \
+    /etc/modprobe.d/hdmi-audio-fix.conf
+install -D -m 0755 "$stage/steamos-hdmi-audio-boot-check" \
+    /etc/steamos-hdmi-audio/boot-check
+install -D -m 0644 "$stage/steamos-hdmi-audio-fix.service" \
+    /etc/systemd/system/steamos-hdmi-audio-fix.service
+install -d -m 0755 /var/lib/steamos-hdmi-audio-fix
+rm -f /var/lib/steamos-hdmi-audio-fix/reboot-attempted-kernel
+systemctl daemon-reload
+systemctl enable steamos-hdmi-audio-fix.service
+echo "Installed and enabled steamos-hdmi-audio-fix.service."
+
+restore_readonly_mode
+trap - EXIT
+rm -rf -- "$stage"
+echo "Rebooting to apply the legacy HDA driver."
+systemctl reboot

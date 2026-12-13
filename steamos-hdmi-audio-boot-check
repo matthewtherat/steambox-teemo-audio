@@ -5,36 +5,124 @@ config=/etc/modprobe.d/hdmi-audio-fix.conf
 state_dir=/var/lib/steamos-hdmi-audio-fix
 attempted_kernel="$state_dir/reboot-attempted-kernel"
 
-expected_config=$'# Force the legacy HDA driver: the AVS HDMI card fails to probe on this device.\noptions snd-intel-dspcfg dsp_driver=1'
-if [[ ! -f "$config" ]] || ! cmp -s "$config" <(printf '%s\n' "$expected_config"); then
-    temp_config="$(mktemp /etc/modprobe.d/hdmi-audio-fix.conf.XXXXXX)"
-    trap 'rm -f "$temp_config"' EXIT
-    printf '%s\n' "$expected_config" > "$temp_config"
-    chmod 0644 "$temp_config"
-    mv -f "$temp_config" "$config"
+readonly_was_enabled=0
+temp_config=""
+
+filesystem_state() {
+    local options
+    options="$(findmnt --noheadings --output OPTIONS --target /etc)" || return 1
+    case ",$options," in
+        *,ro,*) printf 'read-only\n' ;;
+        *) printf 'writable\n' ;;
+    esac
+}
+
+enable_writes() {
+    local state
+    state="$(filesystem_state)" || {
+        echo "Error: could not determine the mount mode for /etc." >&2
+        return 1
+    }
+    if [[ "$state" == read-only ]]; then
+        if ! command -v steamos-readonly >/dev/null 2>&1; then
+            echo "Error: /etc is read-only and steamos-readonly is unavailable." >&2
+            return 1
+        fi
+        readonly_was_enabled=1
+        steamos-readonly disable
+        state="$(filesystem_state)" || {
+            echo "Error: could not verify the mount mode after enabling writes." >&2
+            return 1
+        }
+        if [[ "$state" == read-only ]]; then
+            echo "Error: /etc is still read-only after steamos-readonly disable." >&2
+            return 1
+        fi
+    fi
+}
+
+restore_readonly_mode() {
+    if ((readonly_was_enabled)); then
+        if ! steamos-readonly enable; then
+            return 1
+        fi
+        local state
+        state="$(filesystem_state)" || return 1
+        if [[ "$state" != read-only ]]; then
+            echo "Error: SteamOS read-only mode did not become active." >&2
+            return 1
+        fi
+        readonly_was_enabled=0
+        echo "Restored SteamOS read-only mode."
+    fi
+}
+
+cleanup() {
+    local status=$?
     trap - EXIT
-    echo "Restored $config"
+    if [[ -n "$temp_config" ]]; then
+        rm -f -- "$temp_config" || status=1
+    fi
+    if ((readonly_was_enabled)); then
+        if ! restore_readonly_mode; then
+            echo "Error: failed to restore SteamOS read-only mode." >&2
+            status=1
+        fi
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+expected_config=$'# Force the legacy HDA driver: the AVS HDMI card fails to probe on this device.\noptions snd-intel-dspcfg dsp_driver=1'
+config_needs_repair=0
+if [[ ! -f "$config" ]] || ! cmp -s "$config" <(printf '%s\n' "$expected_config"); then
+    config_needs_repair=1
 fi
 
 driver="$(lspci -nnk -s 00:1f.3 | awk -F ': ' '/Kernel driver in use:/ { print $2; exit }')"
-if [[ "$driver" == snd_hda_intel ]]; then
-    rm -f "$attempted_kernel"
-    echo "HDMI audio driver is active; no reboot required."
-    exit 0
-fi
-
-if [[ "$driver" != snd_soc_avs ]]; then
+if [[ "$driver" != snd_hda_intel && "$driver" != snd_soc_avs ]]; then
     echo "Error: expected snd_soc_avs or snd_hda_intel on 00:1f.3, found '${driver:-none}'." >&2
     exit 1
 fi
 
 kernel="$(uname -r)"
-if [[ -r "$attempted_kernel" ]] && [[ "$(<"$attempted_kernel")" == "$kernel" ]]; then
+if [[ "$driver" == snd_soc_avs ]] &&
+    [[ -r "$attempted_kernel" ]] &&
+    [[ "$(<"$attempted_kernel")" == "$kernel" ]]; then
     echo "Error: HDMI audio still uses snd_soc_avs after a reboot on kernel $kernel; not rebooting again." >&2
     exit 1
 fi
 
+clear_attempt=0
+if [[ "$driver" == snd_hda_intel && -e "$attempted_kernel" ]]; then
+    clear_attempt=1
+fi
+
+if ((config_needs_repair || clear_attempt)) || [[ "$driver" == snd_soc_avs ]]; then
+    enable_writes
+fi
+
+if ((config_needs_repair)); then
+    install -d -m 0755 /etc/modprobe.d
+    temp_config="$(mktemp /etc/modprobe.d/hdmi-audio-fix.conf.XXXXXX)"
+    printf '%s\n' "$expected_config" > "$temp_config"
+    chmod 0644 "$temp_config"
+    mv -f "$temp_config" "$config"
+    temp_config=""
+    echo "Restored $config"
+fi
+
+if [[ "$driver" == snd_hda_intel ]]; then
+    if ((clear_attempt)); then
+        rm -f "$attempted_kernel"
+    fi
+    restore_readonly_mode
+    echo "HDMI audio driver is active; no reboot required."
+    exit 0
+fi
+
 install -d -m 0755 "$state_dir"
 printf '%s\n' "$kernel" > "$attempted_kernel"
+restore_readonly_mode
 echo "HDMI audio is using snd_soc_avs; rebooting once to apply the legacy HDA setting."
 systemctl reboot

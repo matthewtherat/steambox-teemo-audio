@@ -87,8 +87,33 @@ if ! ssh "${SSH_OPTS[@]}" "$TARGET" \
     exit 1
 fi
 
+FILESYSTEM_STATE="$(ssh "${SSH_OPTS[@]}" "$TARGET" '
+    options="$(findmnt --noheadings --output OPTIONS --target /etc)" || exit 1
+    case ",$options," in
+        *,ro,*) printf "read-only\n" ;;
+        *) printf "writable\n" ;;
+    esac
+')" || {
+    printf 'Error: could not determine whether /etc is writable on the device.\n' >&2
+    exit 1
+}
+case "$FILESYSTEM_STATE" in
+    read-only)
+        printf '/etc is currently read-only. After confirmation, the installer will\n'
+        printf 'temporarily enable writes, install the repair, then restore read-only mode.\n'
+        ;;
+    writable)
+        printf '/etc is currently writable.\n'
+        ;;
+    *)
+        printf 'Error: unexpected filesystem status from the device: %s\n' "$FILESYSTEM_STATE" >&2
+        exit 1
+        ;;
+esac
+
 printf '\nThis will install an automatic boot-time repair, force the legacy\n'
 printf 'Intel HDA driver, and reboot %s once to apply the setting.\n' "$TARGET"
+printf 'If /etc is read-only, the installer will restore that mode after installation.\n'
 printf 'The 3.5mm headset jack may be disabled while this setting is active.\n'
 read -r -p 'Continue? [y/N] ' answer
 if [[ ! "$answer" =~ ^[Yy]$ ]]; then
@@ -96,7 +121,7 @@ if [[ ! "$answer" =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-for file in hdmi-audio-fix.conf steamos-hdmi-audio-boot-check steamos-hdmi-audio-fix.service; do
+for file in hdmi-audio-fix.conf steamos-hdmi-audio-boot-check steamos-hdmi-audio-fix.service steamos-hdmi-audio-install; do
     if [[ ! -r "$SCRIPT_DIR/$file" ]]; then
         printf 'Error: required companion file is missing: %s\n' "$SCRIPT_DIR/$file" >&2
         exit 1
@@ -117,6 +142,7 @@ if ! scp "${SSH_OPTS[@]}" \
     "$SCRIPT_DIR/hdmi-audio-fix.conf" \
     "$SCRIPT_DIR/steamos-hdmi-audio-boot-check" \
     "$SCRIPT_DIR/steamos-hdmi-audio-fix.service" \
+    "$SCRIPT_DIR/steamos-hdmi-audio-install" \
     "$TARGET:$REMOTE_TMP/"; then
     ssh "${SSH_OPTS[@]}" "$TARGET" "rm -rf -- '$REMOTE_TMP'" >/dev/null 2>&1 || true
     printf 'Error: could not copy the repair files to the device.\n' >&2
@@ -126,18 +152,7 @@ fi
 printf '\nSSH may prompt for your sudo password on the SteamOS device.\n'
 set +e
 ssh -t "${SSH_OPTS[@]}" "$TARGET" \
-    "sudo -v &&
-     sudo install -D -m 0644 '$REMOTE_TMP/hdmi-audio-fix.conf' /etc/modprobe.d/hdmi-audio-fix.conf &&
-     sudo install -D -m 0755 '$REMOTE_TMP/steamos-hdmi-audio-boot-check' /etc/steamos-hdmi-audio/boot-check &&
-     sudo install -D -m 0644 '$REMOTE_TMP/steamos-hdmi-audio-fix.service' /etc/systemd/system/steamos-hdmi-audio-fix.service &&
-     sudo install -d -m 0755 /var/lib/steamos-hdmi-audio-fix &&
-     sudo rm -f /var/lib/steamos-hdmi-audio-fix/reboot-attempted-kernel &&
-     sudo systemctl daemon-reload &&
-     sudo systemctl enable steamos-hdmi-audio-fix.service &&
-     echo 'Installed and enabled steamos-hdmi-audio-fix.service.' &&
-     rm -rf -- '$REMOTE_TMP' &&
-     echo 'Rebooting...' &&
-     sudo -n systemctl reboot"
+    "sudo -v && sudo bash '$REMOTE_TMP/steamos-hdmi-audio-install' '$REMOTE_TMP'"
 ssh_status=$?
 set -e
 if ((ssh_status != 0)); then
