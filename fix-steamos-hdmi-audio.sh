@@ -12,7 +12,8 @@ usage() {
 Usage: fix-steamos-hdmi-audio.sh [-i SSH_KEY] [user@host]
 
 Reinstalls the legacy Intel HDA driver setting on a SteamOS device, reboots
-it, and checks that HDMI audio is available afterward.
+it, checks that HDMI audio is available afterward, and optionally installs
+Decky Loader and decky-ha-mqtt-plugin.
 
 Options:
   -i SSH_KEY   SSH private key to use (also supports STEAMOS_SSH_KEY)
@@ -21,6 +22,62 @@ Options:
 If user@host is omitted, the script prompts for the SteamOS device IP and
 uses the default username "deck".
 EOF
+}
+
+prompt_yn() {
+    local prompt="$1"
+    local reply=""
+
+    if [[ -t 0 ]]; then
+        read -r -p "$prompt " reply
+    elif [[ -r /dev/tty ]]; then
+        read -r -p "$prompt " reply < /dev/tty
+    else
+        return 1
+    fi
+
+    [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+maybe_install_decky_and_mqtt() {
+    if [[ "${SKIP_DECKY:-0}" == "1" ]]; then
+        printf 'SKIP_DECKY=1 set; skipping Decky Loader and MQTT plugin.\n'
+        return 0
+    fi
+
+    local decky_ready=0
+
+    if prompt_yn 'Install Decky Loader on the SteamOS device? [y/N]'; then
+        printf 'Installing Decky Loader...\n'
+        if ssh -t "${SSH_OPTS[@]}" "$TARGET" \
+            'curl -fsSL https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/install.sh | bash'; then
+            decky_ready=1
+        else
+            printf 'Warning: Decky Loader installer exited with a non-zero status.\n' >&2
+        fi
+    else
+        printf 'Skipping Decky Loader install.\n'
+    fi
+
+    if [[ "${SKIP_DECKY_MQTT:-0}" == "1" ]]; then
+        printf 'SKIP_DECKY_MQTT=1 set; skipping decky-ha-mqtt-plugin.\n'
+        return 0
+    fi
+
+    if ((decky_ready != 1)) && [[ "${FORCE_DECKY_MQTT:-0}" != "1" ]]; then
+        printf 'Decky Loader was skipped or failed; skipping decky-ha-mqtt-plugin (set FORCE_DECKY_MQTT=1 to override).\n'
+        return 0
+    fi
+
+    if prompt_yn 'Install decky-ha-mqtt-plugin on the SteamOS device? [y/N]'; then
+        printf 'Installing decky-ha-mqtt-plugin...\n'
+        if ! ssh -t "${SSH_OPTS[@]}" "$TARGET" \
+            'curl -fsSL https://raw.githubusercontent.com/jjuuzzii/decky-ha-mqtt-plugin/main/scripts/install.sh | sudo bash'; then
+            printf 'Warning: decky-ha-mqtt-plugin installer exited with a non-zero status.\n' >&2
+        fi
+    else
+        printf 'Skipping decky-ha-mqtt-plugin install.\n'
+    fi
 }
 
 while getopts ":i:h" opt; do
@@ -160,5 +217,7 @@ ssh "${SSH_OPTS[@]}" "$TARGET" '
         echo "Warning: could not query PipeWire sinks in this SSH session."
     fi
 '
+
+maybe_install_decky_and_mqtt
 
 printf '\nDone. Select the HDMI/TV output in the SteamOS audio settings if needed.\n'
