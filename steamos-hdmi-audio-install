@@ -1,96 +1,82 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
+set -euo pipefail
 
-stage="${1:-}"
-if [[ ! "$stage" =~ ^/tmp/steamos-hdmi-audio\.[[:alnum:]]+$ ]]; then
-    echo "Error: invalid staging directory." >&2
-    exit 2
-fi
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-readonly_was_enabled=0
+prompt_yn() {
+  local prompt="$1"
+  local reply=""
 
-filesystem_state() {
-    local options
-    options="$(findmnt --noheadings --output OPTIONS --target /etc)" || return 1
-    case ",$options," in
-        *,ro,*) printf 'read-only\n' ;;
-        *) printf 'writable\n' ;;
-    esac
+  if [ -t 0 ]; then
+    read -r -p "$prompt " reply
+  elif [ -r /dev/tty ]; then
+    read -r -p "$prompt " reply < /dev/tty
+  else
+    echo "Non-interactive shell with no TTY; defaulting to No for: $prompt"
+    return 1
+  fi
+
+  case "$reply" in
+    [yY]|[yY][eE][sS]) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
-restore_readonly_mode() {
-    if ((readonly_was_enabled)); then
-        if ! steamos-readonly enable; then
-            return 1
-        fi
-        local state
-        state="$(filesystem_state)" || return 1
-        if [[ "$state" != read-only ]]; then
-            echo "Error: SteamOS read-only mode did not become active." >&2
-            return 1
-        fi
-        readonly_was_enabled=0
-        echo "Restored SteamOS read-only mode."
-    fi
+install_audio_fix() {
+  echo "Installing SteamOS HDMI audio fix files..."
+
+  sudo install -Dm755 "$SCRIPT_DIR/fix-steamos-hdmi-audio.sh" /usr/local/bin/fix-steamos-hdmi-audio.sh
+  sudo install -Dm755 "$SCRIPT_DIR/steamos-hdmi-audio-boot-check" /usr/local/bin/steamos-hdmi-audio-boot-check
+  sudo install -Dm644 "$SCRIPT_DIR/hdmi-audio-fix.conf" /etc/modprobe.d/hdmi-audio-fix.conf
+  sudo install -Dm644 "$SCRIPT_DIR/steamos-hdmi-audio-fix.service" /etc/systemd/system/steamos-hdmi-audio-fix.service
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now steamos-hdmi-audio-fix.service
 }
 
-cleanup() {
-    local status=$?
-    trap - EXIT
-    if ((readonly_was_enabled)); then
-        if ! restore_readonly_mode; then
-            echo "Error: failed to restore SteamOS read-only mode." >&2
-            status=1
-        fi
-    fi
-    rm -rf -- "$stage" || {
-        echo "Warning: could not remove temporary staging directory $stage." >&2
-        status=1
-    }
-    exit "$status"
-}
-trap cleanup EXIT
+install_decky_loader() {
+  if [[ "${SKIP_DECKY:-0}" == "1" ]]; then
+    echo "SKIP_DECKY=1 set; skipping Decky Loader."
+    return 0
+  fi
 
-filesystem_status="$(filesystem_state)" || {
-    echo "Error: could not determine the mount mode for /etc." >&2
-    exit 1
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Warning: curl not found; skipping Decky Loader install." >&2
+    return 1
+  fi
+
+  if prompt_yn "Install Decky Loader? [y/N]"; then
+    echo "Installing Decky Loader..."
+    curl -fsSL https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/install.sh | bash
+  else
+    echo "Skipping Decky Loader install."
+  fi
 }
 
-if [[ "$filesystem_status" == read-only ]]; then
-    if ! command -v steamos-readonly >/dev/null 2>&1; then
-        echo "Error: /etc is read-only and steamos-readonly is unavailable." >&2
-        exit 1
-    fi
-    echo "/etc is read-only; temporarily enabling writes for installation."
-    readonly_was_enabled=1
-    steamos-readonly disable
-    filesystem_status="$(filesystem_state)" || {
-        echo "Error: could not verify the mount mode after enabling writes." >&2
-        exit 1
-    }
-    if [[ "$filesystem_status" == read-only ]]; then
-        echo "Error: /etc is still read-only after steamos-readonly disable." >&2
-        exit 1
-    fi
-fi
+install_decky_ha_mqtt() {
+  if [[ "${SKIP_DECKY_MQTT:-0}" == "1" ]]; then
+    echo "SKIP_DECKY_MQTT=1 set; skipping decky-ha-mqtt-plugin."
+    return 0
+  fi
 
-test_file="$(mktemp /etc/.steamos-hdmi-audio-write-test.XXXXXX)"
-rm -f -- "$test_file"
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Warning: curl not found; skipping decky-ha-mqtt-plugin install." >&2
+    return 1
+  fi
 
-install -D -m 0644 "$stage/hdmi-audio-fix.conf" \
-    /etc/modprobe.d/hdmi-audio-fix.conf
-install -D -m 0755 "$stage/steamos-hdmi-audio-boot-check" \
-    /etc/steamos-hdmi-audio/boot-check
-install -D -m 0644 "$stage/steamos-hdmi-audio-fix.service" \
-    /etc/systemd/system/steamos-hdmi-audio-fix.service
-install -d -m 0755 /var/lib/steamos-hdmi-audio-fix
-rm -f /var/lib/steamos-hdmi-audio-fix/reboot-attempted-kernel
-systemctl daemon-reload
-systemctl enable steamos-hdmi-audio-fix.service
-echo "Installed and enabled steamos-hdmi-audio-fix.service."
+  if prompt_yn "Install decky-ha-mqtt-plugin? [y/N]"; then
+    echo "Installing decky-ha-mqtt-plugin..."
+    curl -fsSL https://raw.githubusercontent.com/jjuuzzii/decky-ha-mqtt-plugin/main/scripts/install.sh | sudo bash
+  else
+    echo "Skipping decky-ha-mqtt-plugin install."
+  fi
+}
 
-restore_readonly_mode
-trap - EXIT
-rm -rf -- "$stage"
-echo "Rebooting to apply the legacy HDA driver."
-systemctl reboot
+main() {
+  install_audio_fix
+  install_decky_loader || echo "Decky Loader step exited with a non-zero status." >&2
+  install_decky_ha_mqtt || echo "decky-ha-mqtt-plugin step exited with a non-zero status." >&2
+  echo "Done."
+}
+
+main "$@"
